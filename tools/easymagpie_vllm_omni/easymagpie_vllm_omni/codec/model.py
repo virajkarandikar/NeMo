@@ -70,6 +70,10 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
             dtype=vllm_config.model_config.dtype,
             prefix=prefix,
         )
+        from easymagpie_vllm_omni.codec.uniform_groups import CodecUniformGroups, uniform_groups_enabled
+
+        # Opt-in: split a mixed-length batch into uniform groups so each takes the batched cuDNN path.
+        self._codec_groups = CodecUniformGroups(self.codec, vllm_config) if uniform_groups_enabled() else None
         self.have_multimodal_outputs = True
         self.has_preprocess = False
         self.has_postprocess = False
@@ -191,7 +195,8 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
                 "EasyMagpie native codec requires one scheduled placeholder per model frame: "
                 f"got {input_ids.numel()} placeholders and {codes.shape[0]} code frames"
             )
-        packed_audio = self.codec(codes)
+        groups = getattr(self, "_codec_groups", None)
+        packed_audio = self.codec(codes) if groups is None else groups.run(codes, frame_counts)
         outputs: list[torch.Tensor] = []
         offset = 0
         for frames, valid_samples in zip(frame_counts, valid_sample_counts, strict=True):
