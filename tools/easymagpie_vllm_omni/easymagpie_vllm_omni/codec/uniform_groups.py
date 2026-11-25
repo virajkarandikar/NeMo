@@ -39,8 +39,9 @@ def uniform_groups_enabled() -> bool:
 
 
 class CodecUniformGroups:
-    def __init__(self, codec, vllm_config) -> None:
+    def __init__(self, codec, vllm_config, graphs=None) -> None:
         self.codec = codec
+        self.graphs = graphs
         self.vllm_config = vllm_config
         self.layers = tuple(module for module in codec.modules() if isinstance(module, CodecStateLayer))
         self.invocations = 0
@@ -58,6 +59,9 @@ class CodecUniformGroups:
             "preserves_request_order": True,
             "pads_frames": False,
         }
+
+    def _run_codec(self, codes: torch.Tensor) -> torch.Tensor:
+        return self.codec(codes) if self.graphs is None else self.graphs.run(codes)
 
     @staticmethod
     def _compatible(metadata, frame_counts) -> bool:
@@ -123,7 +127,7 @@ class CodecUniformGroups:
             # Already uniform: keep the zero-copy path.
             self.group_calls += 1
             self.frames_histogram[frame_counts[0]] += 1
-            return self.codec(codes)
+            return self._run_codec(codes)
         outputs = [None] * len(frame_counts)
         for frames, members in groups.items():
             grouped_codes = torch.cat([codes[offsets[i] : offsets[i + 1]] for i in members], dim=0)
@@ -135,7 +139,7 @@ class CodecUniformGroups:
                     replacements[id(original)] = self._group_metadata(original, members, frames, codes.device)
                 grouped_raw[layer.prefix] = replacements[id(original)]
             with set_forward_context(grouped_raw, self.vllm_config):
-                pcm = self.codec(grouped_codes)
+                pcm = self._run_codec(grouped_codes)
             samples = frames * self.codec.config.samples_per_frame
             for row, member in enumerate(members):
                 outputs[member] = pcm[row * samples : (row + 1) * samples]

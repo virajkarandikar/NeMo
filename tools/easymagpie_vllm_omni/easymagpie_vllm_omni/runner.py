@@ -29,6 +29,7 @@ from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.worker import gpu_ar_worker
 from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
 from vllm_omni.worker.gpu_ar_worker import GPUARWorker
+from vllm_omni.worker.gpu_generation_worker import GPUGenerationWorker
 
 
 def merge_streaming_additional_information(
@@ -61,6 +62,11 @@ def merge_streaming_additional_information(
     meta["resumable"] = True
     merged["meta"] = meta
     return merged
+
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 class EasyMagpieGPUARModelRunner(GPUARModelRunner):
@@ -157,3 +163,22 @@ class EasyMagpieGPUARWorker(GPUARWorker):
             return super().init_device()
         finally:
             gpu_ar_worker.GPUARModelRunner = original_runner_cls
+
+
+class EasyMagpieCodecGPUGenerationWorker(GPUGenerationWorker):
+    """Codec worker that finishes CUDA-graph capture before the stage accepts traffic.
+
+    Only active with ``EASYMAGPIE_VLLM_CODEC_CUDA_GRAPHS=1``; otherwise identical to the upstream worker.
+    """
+
+    def compile_or_warm_up_model(self):
+        import os
+
+        result = super().compile_or_warm_up_model()
+        if os.environ.get("EASYMAGPIE_VLLM_CODEC_CUDA_GRAPHS", "0").lower() in ("1", "true", "yes", "on"):
+            max_batch = int(os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_MAX_BATCH", "32"))
+            frames = tuple(int(f) for f in os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_FRAMES", "1,6,8").split(","))
+            with torch.inference_mode():
+                status = self.model_runner.model.prewarm_codec_graphs(range(1, max_batch + 1), frames)
+            logger.info("codec graph prewarm: %s", {k: v for k, v in status.items() if k != "warmed_shapes"})
+        return result

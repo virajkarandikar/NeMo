@@ -73,11 +73,24 @@ class EasyMagpieCodecForConditionalGeneration(nn.Module):
         from easymagpie_vllm_omni.codec.uniform_groups import CodecUniformGroups, uniform_groups_enabled
 
         # Opt-in: split a mixed-length batch into uniform groups so each takes the batched cuDNN path.
-        self._codec_groups = CodecUniformGroups(self.codec, vllm_config) if uniform_groups_enabled() else None
+        # Opt-in: replay captured CUDA graphs for exact uniform (batch, frames) shapes.
+        from easymagpie_vllm_omni.codec.cuda_graph import CodecCudaGraphs, codec_graphs_enabled
+
+        self._codec_graphs = CodecCudaGraphs(self.codec, vllm_config) if codec_graphs_enabled() else None
+        self._codec_groups = (
+            CodecUniformGroups(self.codec, vllm_config, self._codec_graphs) if uniform_groups_enabled() else None
+        )
         self.have_multimodal_outputs = True
         self.has_preprocess = False
         self.has_postprocess = False
         self.requires_raw_input_tokens = True
+
+    def prewarm_codec_graphs(self, batch_sizes, frame_sizes=(1, 2, 6, 8), *, descending=False):
+        """Capture codec graph shapes after state-cache binding and before service."""
+        graphs = getattr(self, "_codec_graphs", None)
+        if graphs is None:
+            return {"enabled": False}
+        return graphs.prewarm(batch_sizes, frame_sizes, descending=descending)
 
     def embed_input_ids(self, input_ids: torch.Tensor, **_: Any) -> torch.Tensor:
         return torch.zeros((input_ids.shape[0], 1), dtype=torch.float32, device=input_ids.device)
