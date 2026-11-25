@@ -66,6 +66,37 @@ def merge_streaming_additional_information(
 class EasyMagpieGPUARModelRunner(GPUARModelRunner):
     """GPU AR runner that restores streaming chunk metadata propagation."""
 
+    def _maybe_run_batch_preprocess(self, req_ids: list[str], device: torch.device) -> None:
+        """Resolve every single-token decode row once, then let the model batch its decode-buffer updates."""
+        super()._maybe_run_batch_preprocess(req_ids, device)
+        model = getattr(self, "model", None)
+        prepare = getattr(model, "prepare_decode_batch", None)
+        if not callable(prepare) or not getattr(model, "_batched_decode_prepare_enabled", False):
+            return
+        count = len(req_ids)
+        counts = getattr(self, "_omni_num_scheduled_tokens_np", None)
+        host = self.query_start_loc.cpu
+        if counts is None or count == 0 or len(counts) < count or host.numel() < count:
+            return
+        rows = []
+        for index, req_id in enumerate(req_ids):
+            request = self.requests.get(req_id)
+            prompt = getattr(request, "prompt_token_ids", None)
+            if request is None or prompt is None or int(counts[index]) != 1:
+                continue
+            if int(self.input_batch.num_computed_tokens_cpu[index]) < len(prompt):
+                continue
+            rows.append((int(host[index]), self.model_intermediate_buffer.get(req_id, {})))
+        prepare(rows, device)
+
+    def _preprocess(self, *args, **kwargs):
+        try:
+            return super()._preprocess(*args, **kwargs)
+        finally:
+            clear = getattr(getattr(self, "model", None), "clear_decode_batch", None)
+            if callable(clear):
+                clear()
+
     def _update_states(self, scheduler_output, *args, **kwargs):
         result = super()._update_states(scheduler_output, *args, **kwargs)
         observer = getattr(getattr(self, 'model', None), '_timestamp_observer', None)

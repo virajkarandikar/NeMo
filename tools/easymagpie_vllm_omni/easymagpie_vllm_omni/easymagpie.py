@@ -284,6 +284,11 @@ class EasyMagpieTTSForConditionalGeneration(
         if self.has_phoneme:
             self._dec_phoneme_tokens = torch.zeros(max_num_tokens, arch.phoneme_stacking_factor, dtype=torch.long)
             self._dec_phoneme_valid = torch.zeros(max_num_tokens, dtype=torch.long)
+        # Batched decode preparation (opt-in): the runner resolves all single-token decode rows once per
+        # step and ``prepare_decode_batch`` updates the buffers above with a handful of launches instead of
+        # about ten per request. Results are consumed by ``preprocess`` and dropped after every batch.
+        self._batched_decode_prepare_enabled = os.environ.get("EASYMAGPIE_BATCHED_DECODE_PREPARE", "0") == "1"
+        self._prepared_decode_updates: dict[int, dict[str, Any]] = {}
 
         self._out_codes = torch.full(
             (max_num_tokens, self.num_codebooks),
@@ -1487,6 +1492,9 @@ class EasyMagpieTTSForConditionalGeneration(
         device: torch.device,
         info_dict: dict[str, Any],
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        prepared = self._prepared_decode_updates.pop(start, None)
+        if prepared is not None:
+            return input_ids, self._decode_zero_embedding, prepared
         decode_offset = int(info_dict.get("decode_offset", 0) or 0)
         info_update: dict[str, Any] = {"decode_offset": decode_offset + 1}
 
@@ -1582,6 +1590,119 @@ class EasyMagpieTTSForConditionalGeneration(
 
         inputs_embeds_out = torch.zeros((1, self.embedding_dim), device=device, dtype=self._combined_embeddings.dtype)
         return input_ids, inputs_embeds_out, info_update
+
+    def prepare_decode_batch(self, rows: list[tuple[int, dict[str, Any]]], device: torch.device) -> None:
+        """Batch the decode-channel updates of every eligible single-token decode row.
+
+        ``rows`` holds ``(row start, request info)`` pairs for decode requests. Metadata stays on the host and is
+        uploaded once; owned feedback stays on its current device. Rows that need anything special (streamed
+        ``additional_information``, user-audio prefill, timestamps, feedback on another device or of the wrong
+        width) are left to the single-request path, so the result is identical to the per-request loop.
+        """
+        self.clear_decode_batch()
+        if not self._batched_decode_prepare_enabled:
+            return
+        widths = {"last_audio_codes": self.num_codebooks}
+        if self.has_phoneme:
+            widths["last_phoneme_token"] = self.arch.phoneme_stacking_factor
+        eligible = []
+        for start, info in rows:
+            if (
+                isinstance(info.get("additional_information"), dict)
+                or info.get("user_audio_prefilled")
+                or info.get("return_timestamps")
+            ):
+                continue
+            if any(
+                isinstance(info.get(key), torch.Tensor)
+                and info[key].numel() > 0
+                and (info[key].device != device or info[key].dtype != torch.long or info[key].numel() < width)
+                for key, width in widths.items()
+            ):
+                continue
+            ended = info.get("phoneme_ended", False)
+            if isinstance(ended, torch.Tensor) and (
+                ended.device != device or ended.dtype != torch.bool or ended.numel() != 1
+            ):
+                continue
+            eligible.append((start, info))
+        if len(eligible) < 2:
+            return
+
+        if not hasattr(self, "_decode_zero_embedding"):
+            self._decode_zero_embedding = self._combined_embeddings.new_zeros(1, self.embedding_dim)
+            self._decode_bool_constants = torch.tensor([False, True], device=device)
+
+        metadata, audio, phonemes, ended_flags, updates = [], [], [], [], []
+        for start, info in eligible:
+            offset = int(info.get("decode_offset", 0) or 0)
+            update: dict[str, Any] = {"decode_offset": offset + 1}
+            text_tokens = info.get("text_tokens") or []
+            incoming = info.get("text_token") or []
+            if incoming:
+                text_tokens, appended = _merge_streaming_text_chunk(text_tokens, incoming, info.get("text_token_start"))
+                if appended:
+                    update["text_tokens"] = text_tokens
+            text_valid = offset < len(text_tokens)
+            text_token = int(text_tokens[offset]) if text_valid else 0
+
+            last_audio = info.get("last_audio_codes")
+            has_audio = isinstance(last_audio, torch.Tensor) and last_audio.numel() > 0
+            audio_mode = 0 if offset < self.speech_delay else 1
+            if offset > self.speech_delay and has_audio:
+                audio_mode = 2
+            audio.append(
+                last_audio.reshape(-1)[: self.num_codebooks] if audio_mode == 2 else self._dec_audio_codes[start]
+            )
+            phoneme_mode = 0
+            if self.has_phoneme:
+                last_phoneme = info.get("last_phoneme_token")
+                if offset == self.phonemes_delay:
+                    phoneme_mode = 1
+                elif offset > self.phonemes_delay and isinstance(last_phoneme, torch.Tensor) and last_phoneme.numel():
+                    phoneme_mode = 2
+                phonemes.append(
+                    last_phoneme.reshape(-1)[: self.arch.phoneme_stacking_factor]
+                    if phoneme_mode == 2
+                    else self._dec_phoneme_tokens[start]
+                )
+                ended = info.get("phoneme_ended", False)
+                ended_flags.append(
+                    ended.reshape(())
+                    if isinstance(ended, torch.Tensor)
+                    else self._decode_bool_constants[int(bool(ended))]
+                )
+            metadata.append((start, text_token, int(text_valid), audio_mode, phoneme_mode))
+            updates.append(update)
+
+        # One metadata upload replaces the per-request scalar writes. Feedback stacks own their data before any
+        # destination row is overwritten.
+        meta = torch.tensor(metadata, device=device, dtype=torch.long)
+        indices, text, text_valid, audio_mode, phoneme_mode = meta.unbind(dim=1)
+        self._dec_text_tokens.index_copy_(
+            0, indices, torch.where(text_valid.bool(), text, self._dec_text_tokens[indices])
+        )
+        self._dec_text_mask.index_copy_(0, indices, text_valid)
+        audio_codes = torch.stack(audio)
+        audio_codes = torch.where(audio_mode[:, None] == 1, self.arch.audio_bos_id, audio_codes)
+        self._dec_audio_codes.index_copy_(0, indices, audio_codes)
+        self._dec_audio_valid.index_copy_(0, indices, (audio_mode > 0).long())
+
+        if self.has_phoneme:
+            previous_ended = torch.stack(ended_flags)
+            phoneme_tokens = torch.stack(phonemes)
+            phoneme_tokens = torch.where(phoneme_mode[:, None] == 1, self.phoneme_bos_id, phoneme_tokens)
+            self._dec_phoneme_tokens.index_copy_(0, indices, phoneme_tokens)
+            self._dec_phoneme_valid.index_copy_(0, indices, ((phoneme_mode > 0) & ~previous_ended).long())
+            ended = previous_ended | ((phoneme_mode == 2) & (phoneme_tokens == self.phoneme_eos_id).any(dim=1))
+            for index, update in enumerate(updates):
+                update["phoneme_ended"] = ended[index]
+
+        self._prepared_decode_updates = {start: update for (start, _), update in zip(eligible, updates, strict=True)}
+
+    def clear_decode_batch(self) -> None:
+        """Discard host preparation results before request rows can be reused."""
+        self._prepared_decode_updates = {}
 
     def postprocess(self, hidden_states: torch.Tensor, multimodal_outputs: Optional[dict[str, Any]] = None, **_: Any):
         """Stash the last frame's codes (and phoneme) for the next decode step."""
