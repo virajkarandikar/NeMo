@@ -92,7 +92,9 @@ def test_terminal_stop_without_discard_is_inert(monkeypatch):
 
 @pytest.mark.parametrize("remaining_placeholders", [0, 1, 2])
 def test_segment_stop_discards_and_rolls_back_exact_inflight_count(monkeypatch, remaining_placeholders):
+    """vLLM-Omni 0.24 contract: hardcoded discard of 1 and no rollback, which the plugin corrects."""
     scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler._omni_corrects_stop = False
     request = SimpleNamespace(
         async_tokens_to_discard=0,
         num_computed_tokens=20,
@@ -117,6 +119,56 @@ def test_segment_stop_discards_and_rolls_back_exact_inflight_count(monkeypatch, 
     assert outputs == "outputs"
     assert request.async_tokens_to_discard == remaining_placeholders
     assert request.num_computed_tokens == 20 - remaining_placeholders
+
+
+@pytest.mark.parametrize("remaining_placeholders", [0, 1, 2])
+def test_segment_stop_is_rolled_back_exactly_once_when_omni_already_corrects(monkeypatch, remaining_placeholders):
+    """vLLM-Omni 0.26 contract: omni discards the outstanding tokens and rolls back itself; the plugin must not repeat it."""
+    scheduler = object.__new__(EasyMagpieARAsyncScheduler)
+    scheduler._omni_corrects_stop = True
+    request = SimpleNamespace(
+        async_tokens_to_discard=0,
+        num_computed_tokens=20,
+        num_output_placeholders=remaining_placeholders + 1,
+    )
+
+    def fake_update_request_with_output(self, req, new_token_ids):
+        req.num_output_placeholders -= 1  # stopping token returned
+        return new_token_ids, True
+
+    def fake_update_from_output(self, scheduler_output, model_runner_output):
+        self._update_request_with_output(request, [7])
+        outstanding = request.num_output_placeholders
+        if outstanding > 0:
+            request.async_tokens_to_discard = outstanding
+            request.num_computed_tokens -= outstanding
+            request.num_output_placeholders = 0
+        return "outputs"
+
+    monkeypatch.setattr(OmniARAsyncScheduler, "_update_request_with_output", fake_update_request_with_output)
+    monkeypatch.setattr(OmniARAsyncScheduler, "update_from_output", fake_update_from_output)
+
+    assert scheduler.update_from_output(None, None) == "outputs"
+    assert request.async_tokens_to_discard == remaining_placeholders
+    assert request.num_computed_tokens == 20 - remaining_placeholders  # not 20 - 2 * remaining_placeholders
+
+
+def test_omni_stop_correction_detection_and_override(monkeypatch):
+    import inspect as _inspect
+
+    from easymagpie_vllm_omni import scheduler as scheduler_module
+
+    monkeypatch.delenv("EASYMAGPIE_SEGMENT_STOP_CORRECTION", raising=False)
+    monkeypatch.setattr(_inspect, "getsource", lambda obj: "request.async_tokens_to_discard = outstanding_async_tokens")
+    assert scheduler_module._omni_corrects_segment_stop() is True  # 0.26-style source
+    monkeypatch.setattr(_inspect, "getsource", lambda obj: "request.async_tokens_to_discard = 1  # hardcoded")
+    assert scheduler_module._omni_corrects_segment_stop() is False  # 0.24-style source
+    monkeypatch.setattr(_inspect, "getsource", lambda obj: (_ for _ in ()).throw(OSError("no source")))
+    assert scheduler_module._omni_corrects_segment_stop() is False  # undetectable: keep the 0.24 correction
+    monkeypatch.setenv("EASYMAGPIE_SEGMENT_STOP_CORRECTION", "off")
+    assert scheduler_module._omni_corrects_segment_stop() is True
+    monkeypatch.setenv("EASYMAGPIE_SEGMENT_STOP_CORRECTION", "on")
+    assert scheduler_module._omni_corrects_segment_stop() is False
 
 
 def test_terminal_streaming_output_clears_segment_marker(monkeypatch):

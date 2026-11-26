@@ -21,6 +21,7 @@ Configure it on a single-stage deployment with::
 from __future__ import annotations
 
 import copy
+import inspect
 import os
 import threading
 from collections import Counter
@@ -31,6 +32,26 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
 from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
 from vllm_omni.distributed.omni_connectors.transfer_adapter.chunk_transfer_adapter import OmniChunkTransferAdapter
+
+
+def _omni_corrects_segment_stop() -> bool:
+    """True when vLLM-Omni's own segment-stop handler already discards the in-flight async tokens and rolls back.
+
+    vLLM-Omni 0.24 hardcoded ``async_tokens_to_discard = 1`` and never rolled ``num_computed_tokens`` back, which the
+    stop correction below repairs. vLLM-Omni 0.26 discards exactly the outstanding tokens and rolls back by the same
+    amount, so applying the correction again subtracts that count twice and the resumed request regenerates positions it
+    had already produced (repeated words at chunk boundaries). ``EASYMAGPIE_SEGMENT_STOP_CORRECTION`` forces the
+    behaviour: ``on`` always applies the correction, ``off`` never does, ``auto`` (default) detects it from the source.
+    """
+    mode = os.environ.get("EASYMAGPIE_SEGMENT_STOP_CORRECTION", "auto").lower()
+    if mode == "on":
+        return False
+    if mode == "off":
+        return True
+    try:
+        return "outstanding_async_tokens" in inspect.getsource(OmniARAsyncScheduler.update_from_output)
+    except (OSError, TypeError):
+        return False
 
 
 class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
@@ -224,6 +245,8 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
 
         super().add_request(request)
 
+    _omni_corrects_stop = _omni_corrects_segment_stop()
+
     def _update_request_with_output(self, request: Request, new_token_ids):
         new_token_ids, stopped = super()._update_request_with_output(request, new_token_ids)
         if stopped:
@@ -244,8 +267,9 @@ class EasyMagpieARAsyncScheduler(OmniARAsyncScheduler):
         try:
             outputs = super().update_from_output(scheduler_output, model_runner_output)
             for request, snap in self._emp_stopped_this_step:
-                # Only correct resumable stops where omni actually armed a discard.
-                if getattr(request, "async_tokens_to_discard", 0) > 0:
+                # Only correct resumable stops where omni actually armed a discard, and only when omni has not already
+                # corrected the accounting itself (0.26): doing both would roll the request back twice.
+                if not self._omni_corrects_stop and getattr(request, "async_tokens_to_discard", 0) > 0:
                     request.async_tokens_to_discard = snap
                     if snap > 0:
                         request.num_computed_tokens -= snap
