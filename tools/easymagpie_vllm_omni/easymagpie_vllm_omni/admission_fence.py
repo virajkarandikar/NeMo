@@ -31,7 +31,14 @@ class AdmissionDecodeFence:
 
     limit = int(os.environ.get("EASYMAGPIE_ADMISSION_DECODE_FENCE_STEPS", "4"))
     # Prompt length of a cold (fresh) request; the fence arms only after a full cold prefill of this size.
+    # 0 means any prompt length: every request prefilled whole in one step arms the fence (v2 voices differ in length).
     cold_tokens = int(os.environ.get("EASYMAGPIE_ADMISSION_COLD_PROMPT_TOKENS", "71"))
+
+    def _cold_length(self, prompt_len):
+        """The length of the cold prefill this fence protects; ``None`` when the prompt does not qualify."""
+        if prompt_len is None or prompt_len <= 0:
+            return None
+        return prompt_len if self.cold_tokens == 0 or prompt_len == self.cold_tokens else None
 
     def __init__(self, scheduler):
         if not scheduler.phase_admission_enabled:
@@ -73,7 +80,7 @@ class AdmissionDecodeFence:
                 scheduler.requests.get(rid) is owner
                 and owner.status == RequestStatus.RUNNING
                 and owner.num_preemptions == 0
-                and owner.num_computed_tokens >= self.cold_tokens
+                and owner.num_computed_tokens >= (self.cold_tokens or owner.num_prompt_tokens)
                 and not scheduler._phase_request_is_prefill(owner)
             ):
                 live[rid] = owner
@@ -119,12 +126,12 @@ class AdmissionDecodeFence:
             if (
                 data.num_computed_tokens == 0
                 and data.prompt_token_ids is not None
-                and len(data.prompt_token_ids) == self.cold_tokens
-                and scheduled.get(rid) == self.cold_tokens
+                and self._cold_length(len(data.prompt_token_ids)) is not None
+                and scheduled.get(rid) == len(data.prompt_token_ids)
                 and owner is not None
                 and owner.status == RequestStatus.RUNNING
                 and owner.num_preemptions == 0
-                and owner.num_computed_tokens == self.cold_tokens
+                and owner.num_computed_tokens == len(data.prompt_token_ids)
                 and not owner.is_prefill_chunk
             ):
                 owners[rid] = owner
