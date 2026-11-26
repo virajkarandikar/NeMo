@@ -22,6 +22,7 @@ preserving model-generated state such as ``decode_offset`` and ``text_tokens``.
 """
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -221,6 +222,26 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
 
 class EasyMagpieGPUARWorker(GPUARWorker):
     """GPU AR worker that constructs :class:`EasyMagpieGPUARModelRunner`."""
+
+    def compile_or_warm_up_model(self):
+        """Optionally capture the cold-prefill Mamba graph islands after upstream warmup and cache binding.
+
+        Active only with ``EASYMAGPIE_MAMBA_PREFILL_ISLANDS=1``; capture happens before the engine admits its first
+        request, never at request time.
+        """
+        result = super().compile_or_warm_up_model()
+        if os.environ.get("EASYMAGPIE_MAMBA_PREFILL_ISLANDS") == "1":
+            from .mamba_prefill_islands import prewarm_model
+
+            status = prewarm_model(self.model_runner.get_model(), self.model_runner)
+            self._mamba_prefill_startup_complete = True
+            logger.warning(
+                "mamba prefill islands: entries=%s frozen=%s startup=%s",
+                status.get("entries"),
+                status.get("frozen"),
+                (status.get("startup") or {}).get("seconds"),
+            )
+        return result
 
     def init_device(self):
         # GPUARWorker hardcodes its module-level GPUARModelRunner symbol rather
