@@ -377,6 +377,68 @@ def test_native_codec_empty_segment_marker_wakes_scheduler_without_resetting_sta
     assert adapter._finished_load_reqs == {"request"}
 
 
+def _codec_request(prompt, computed, info):
+    return SimpleNamespace(
+        prompt_token_ids=list(prompt),
+        request_id="request",
+        _all_token_ids=list(prompt),
+        num_computed_tokens=computed,
+        num_prompt_tokens=len(prompt),
+        additional_information=info,
+        update_block_hashes=lambda: None,
+    )
+
+
+def _codec_adapter():
+    adapter = object.__new__(OmniChunkTransferAdapter)
+    adapter._easymagpie_num_quantizers = 2
+    adapter._easymagpie_chunk_lock = threading.Lock()
+    adapter.segment_finished_requests = set()
+    adapter._finished_load_reqs = set()
+    return adapter
+
+
+@pytest.mark.parametrize("payload_is_terminal", [False, True])
+def test_native_codec_empty_payload_does_not_replay_the_previous_chunk(monkeypatch, payload_is_terminal):
+    """vLLM-Omni 0.26 keeps the previous chunk's codes in additional_information when an empty payload arrives."""
+    adapter = _codec_adapter()
+    stale = torch.ones((3, 2), dtype=torch.long)
+    request = _codec_request([0, 0, 0], 3, {"codes": {"audio": stale}})
+
+    def fake_poll(self, req):
+        req.prompt_token_ids = [0]  # the base adapter's scheduler-boundary placeholder
+        req._all_token_ids[:] = []
+        req.num_computed_tokens = 0
+        # the same codes dict, hence the same tensor object, survives the merge
+        req.additional_information = {"codes": request.additional_information["codes"], "meta": {"is_segment_finished": True}}
+        return True
+
+    monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
+
+    assert _poll_native_codec_chunk(adapter, request) is True
+    assert request.prompt_token_ids == [0, 0, 0]  # no frames appended: the stale chunk is not scheduled again
+    assert request.num_prompt_tokens == 3
+    assert request.num_computed_tokens == 3
+
+
+def test_native_codec_new_chunk_after_an_earlier_one_is_scheduled(monkeypatch):
+    adapter = _codec_adapter()
+    request = _codec_request([0, 0, 0], 3, {"codes": {"audio": torch.ones((3, 2), dtype=torch.long)}})
+
+    def fake_poll(self, req):
+        req.prompt_token_ids = [0]
+        req._all_token_ids[:] = []
+        req.num_computed_tokens = 0
+        req.additional_information = {"codes": {"audio": torch.zeros((4, 2), dtype=torch.long)}}  # a new tensor
+        return True
+
+    monkeypatch.setattr(OmniChunkTransferAdapter, "_poll_single_request", fake_poll)
+
+    assert _poll_native_codec_chunk(adapter, request) is True
+    assert request.prompt_token_ids == [0] * 7  # 3 retained + 4 new frames
+    assert request.num_computed_tokens == 3
+
+
 def test_codec_segment_stop_consumes_late_boundary_readiness(monkeypatch):
     scheduler = object.__new__(EasyMagpieCodecScheduler)
     scheduler.chunk_transfer_adapter = SimpleNamespace(

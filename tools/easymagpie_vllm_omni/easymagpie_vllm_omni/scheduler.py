@@ -343,8 +343,16 @@ def _set_segment_finished(outputs, request_id: str, value: bool) -> None:
                 output.is_segment_finished = value
 
 
+def _payload_audio(info):
+    """The acoustic-code tensor held in a request's connector payload, or ``None``."""
+    codes = info.get("codes") if isinstance(info, dict) else None
+    audio = codes.get("audio") if isinstance(codes, dict) else None
+    return audio if isinstance(audio, torch.Tensor) else None
+
+
 def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request: Request) -> bool:
     """Receive a chunk without resetting the vLLM state-cache position."""
+    audio_before_poll = _payload_audio(getattr(request, "additional_information", None))
     old_num_computed_tokens = request.num_computed_tokens
     # Async-chunk prewarm may install one unscheduled placeholder before the
     # first real payload. Only tokens with materialized state are retained.
@@ -371,7 +379,17 @@ def _poll_native_codec_chunk_unlocked(adapter: OmniChunkTransferAdapter, request
             adapter._finished_load_reqs.add(request.request_id)
         return segment_boundary_received
 
-    frames = _codec_payload_frames(request.additional_information, adapter._easymagpie_num_quantizers)
+    # vLLM-Omni 0.26 merges a received payload into ``additional_information`` and skips the ``codes`` entry when the
+    # payload carries no codes (a segment-boundary marker, or an empty terminal payload), so the previous chunk's codes
+    # stay in place. Counting frames from that field would schedule the previous chunk a second time (about 0.5 s of
+    # repeated audio per request). Only codes delivered by this poll, a new tensor, count as frames.
+    audio_after_poll = _payload_audio(request.additional_information)
+    delivered_new_codes = audio_after_poll is not None and audio_after_poll is not audio_before_poll
+    frames = (
+        _codec_payload_frames(request.additional_information, adapter._easymagpie_num_quantizers)
+        if delivered_new_codes
+        else 0
+    )
     placeholders = [0] * frames
     request.prompt_token_ids = old_prompt + placeholders
     request._all_token_ids[:] = old_all_token_ids + placeholders
