@@ -75,7 +75,7 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
     def _maybe_run_batch_preprocess(self, req_ids: list[str], device: torch.device) -> None:
         """Resolve every single-token decode row once, then let the model batch its decode-buffer updates."""
         super()._maybe_run_batch_preprocess(req_ids, device)
-        model = getattr(self, "model", None)
+        model = self.get_model()
         prepare = getattr(model, "prepare_decode_batch", None)
         if not callable(prepare) or not getattr(model, "_batched_decode_prepare_enabled", False):
             return
@@ -89,8 +89,12 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
             request = self.requests.get(req_id)
             prompt = getattr(request, "prompt_token_ids", None)
             if request is None or prompt is None or int(counts[index]) != 1:
+                self._cd_skip = getattr(self, "_cd_skip", {})
+                self._cd_skip["multi_or_none"] = self._cd_skip.get("multi_or_none", 0) + 1
                 continue
             if int(self.input_batch.num_computed_tokens_cpu[index]) < len(prompt):
+                self._cd_skip = getattr(self, "_cd_skip", {})
+                self._cd_skip["prefill_phase"] = self._cd_skip.get("prefill_phase", 0) + 1
                 continue
             rows.append((int(host[index]), self.model_intermediate_buffer.get(req_id, {})))
         prepare(rows, device)
@@ -120,6 +124,71 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
             else:
                 self._store_value(existing, key, value, top_level_gpu_keys)
         request.additional_information_cpu = existing
+
+    def _try_complete_decode_preprocess(self, input_ids, inputs_embeds, counts) -> bool:
+        """Finish a pure single-token decode batch without the generic per-request loop.
+
+        Called by the runtime hook after the base runner has prepared metadata and buffers. Applies only when every
+        scheduled request is a one-token decode whose update was already resolved by ``prepare_decode_batch``
+        (so the model's decode channels are already written). A decode row's embedding is zero and its input id is
+        unchanged, so the remaining work is zeroing the embedding rows and storing each request's update. Anything
+        else (a prefill row, an ineligible request, a missing prepared update) returns ``False`` untouched and the
+        generic loop handles the whole batch.
+        """
+        model = self.get_model()
+        if not getattr(model, "_complete_decode_preprocess_enabled", False):
+            return False
+        self._complete_decode_attempts = getattr(self, "_complete_decode_attempts", 0) + 1
+        reasons = self.__dict__.setdefault("_complete_decode_declines", {})
+        req_ids = self.input_batch.req_ids
+        count = len(req_ids)
+        prepared = getattr(model, "_prepared_decode_updates", None)
+        hit = False
+        reason = None
+        bucket = "rows_1" if count <= 1 else "rows_2_7" if count < 8 else "rows_8_31" if count < 32 else "rows_32_127" if count < 128 else "rows_128p"
+        reasons[bucket] = reasons.get(bucket, 0) + 1
+        _tk = int(input_ids.shape[0]) if input_ids is not None else -1
+        _tb = "tok_" + ("none" if _tk < 0 else "1" if _tk <= 1 else "2_15" if _tk < 16 else "16_127" if _tk < 128 else "128p")
+        reasons[_tb] = reasons.get(_tb, 0) + 1
+        reasons["len_counts_max"] = max(reasons.get("len_counts_max", 0), len(counts))
+        reasons["batch_req_max"] = max(reasons.get("batch_req_max", 0), len(self.input_batch.req_ids))
+        if inputs_embeds is None:
+            reason = "no_embeds"
+        elif not count:
+            reason = "empty"
+        elif not prepared or len(prepared) != count:
+            reason = "not_every_row_prepared"
+        elif len(counts) < count or inputs_embeds.shape[0] < count or not all(int(n) == 1 for n in counts[:count]):
+            reason = "not_all_single_token"
+        elif self.query_start_loc.cpu[: count + 1].tolist() != list(range(count + 1)) or not all(
+            index in prepared for index in range(count)
+        ):
+            reason = "row_order"
+        if reason is None:
+            inputs_embeds[:count].zero_()
+            for index, req_id in enumerate(req_ids):
+                self._update_intermediate_buffer(req_id, prepared[index])
+            model._prepared_decode_updates = {}
+            self._complete_decode_hits = getattr(self, "_complete_decode_hits", 0) + 1
+            hit = True
+        else:
+            reasons[reason] = reasons.get(reason, 0) + 1
+            if reason == "not_every_row_prepared":
+                reasons["rows_total"] = reasons.get("rows_total", 0) + count
+                reasons["rows_prepared"] = reasons.get("rows_prepared", 0) + len(prepared or ())
+                mixed = sum(1 for n in counts[:count] if int(n) != 1)
+                reasons["rows_multi_token"] = reasons.get("rows_multi_token", 0) + mixed
+        if count >= 8:
+            self._complete_decode_big = getattr(self, "_complete_decode_big", 0) + 1
+        if self._complete_decode_attempts % 2000 == 0 or (count >= 8 and self._complete_decode_big % 50 == 0):
+            logger.warning(
+                "complete decode preprocess: %d/%d steps took the batched path; declines: %s",
+                getattr(self, "_complete_decode_hits", 0),
+                self._complete_decode_attempts,
+                {**reasons, **{"skip_" + k: v for k, v in getattr(self, "_cd_skip", {}).items()},
+                 "PDB": dict(getattr(model, "_prepare_decode_stats", {}))},
+            )
+        return hit
 
     def _preprocess(self, *args, **kwargs):
         try:

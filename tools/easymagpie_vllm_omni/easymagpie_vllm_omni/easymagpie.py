@@ -288,6 +288,8 @@ class EasyMagpieTTSForConditionalGeneration(
         # step and ``prepare_decode_batch`` updates the buffers above with a handful of launches instead of
         # about ten per request. Results are consumed by ``preprocess`` and dropped after every batch.
         self._batched_decode_prepare_enabled = os.environ.get("EASYMAGPIE_BATCHED_DECODE_PREPARE", "0") == "1"
+        # Opt-in (needs batched decode prepare): let the runner finish a pure single-token decode batch in one step.
+        self._complete_decode_preprocess_enabled = os.environ.get("EASYMAGPIE_COMPLETE_DECODE_PREPROCESS", "0") == "1"
         self._prepared_decode_updates: dict[int, dict[str, Any]] = {}
 
         self._out_codes = torch.full(
@@ -1606,27 +1608,47 @@ class EasyMagpieTTSForConditionalGeneration(
         if self.has_phoneme:
             widths["last_phoneme_token"] = self.arch.phoneme_stacking_factor
         eligible = []
+        stats = self.__dict__.setdefault("_prepare_decode_stats", {})
+
+        def _reject(reason: str) -> None:
+            stats[reason] = stats.get(reason, 0) + 1
+
+        stats["calls"] = stats.get("calls", 0) + 1
         for start, info in rows:
-            if (
-                isinstance(info.get("additional_information"), dict)
-                or info.get("user_audio_prefilled")
-                or info.get("return_timestamps")
-            ):
+            if isinstance(info.get("additional_information"), dict):
+                _reject("additional_information")
                 continue
-            if any(
-                isinstance(info.get(key), torch.Tensor)
-                and info[key].numel() > 0
-                and (info[key].device != device or info[key].dtype != torch.long or info[key].numel() < width)
-                for key, width in widths.items()
-            ):
+            if info.get("user_audio_prefilled"):
+                _reject("user_audio_prefilled")
+                continue
+            if info.get("return_timestamps"):
+                _reject("return_timestamps")
+                continue
+            mismatch = None
+            for key, width in widths.items():
+                value = info.get(key)
+                if isinstance(value, torch.Tensor) and value.numel() > 0:
+                    if value.device != device:
+                        mismatch = key + "_device"
+                    elif value.dtype != torch.long:
+                        mismatch = key + "_dtype"
+                    elif value.numel() < width:
+                        mismatch = key + "_width"
+                if mismatch:
+                    break
+            if mismatch:
+                _reject(mismatch)
                 continue
             ended = info.get("phoneme_ended", False)
             if isinstance(ended, torch.Tensor) and (
                 ended.device != device or ended.dtype != torch.bool or ended.numel() != 1
             ):
+                _reject("phoneme_ended")
                 continue
             eligible.append((start, info))
+            stats["eligible"] = stats.get("eligible", 0) + 1
         if len(eligible) < 2:
+            stats["too_few_eligible"] = stats.get("too_few_eligible", 0) + 1
             return
 
         if not hasattr(self, "_decode_zero_embedding"):
