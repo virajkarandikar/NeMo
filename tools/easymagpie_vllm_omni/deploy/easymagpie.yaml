@@ -17,9 +17,9 @@ connectors:
       connector_get_max_wait_first_chunk: 3000
       connector_get_max_wait: 300
       # Native vLLM state pages retain the decoder's exact causal history.
-      # Two startup chunks provide playback headroom before steady-state streaming.
+      # A short first chunk lowers time to first audio; the second chunk restores playback headroom.
       codec_chunk_frames: 8
-      codec_startup_chunk_frames: [6, 6]
+      codec_startup_chunk_frames: [2, 6]
 
 stages:
   # Keep engine settings flat at the stage level; nested settings are not parsed.
