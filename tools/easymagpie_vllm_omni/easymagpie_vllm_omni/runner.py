@@ -256,15 +256,31 @@ class EasyMagpieGPUARWorker(GPUARWorker):
 
 
 class EasyMagpieCodecGPUGenerationWorker(GPUGenerationWorker):
-    """Codec worker that finishes CUDA-graph capture before the stage accepts traffic.
+    """Codec worker with two opt-in startup behaviours; otherwise identical to the upstream worker.
 
-    Only active with ``EASYMAGPIE_VLLM_CODEC_CUDA_GRAPHS=1``; otherwise identical to the upstream worker.
+    ``EASYMAGPIE_VLLM_CODEC_CUDA_GRAPHS=1`` finishes CUDA-graph capture before the stage accepts traffic.
+    ``EASYMAGPIE_CODEC_RELEASE_CACHE=1`` returns PyTorch's cached-but-unused GPU memory to the driver once
+    warm-up is done. The startup profiling pass runs the codec at its largest batch (``max_num_batched_tokens``,
+    sized for the longest request), and the caching allocator would otherwise keep that peak reserved for the
+    life of the process although normal steps are far smaller. Tensors still in use are not affected.
     """
 
     def compile_or_warm_up_model(self):
         import os
 
         result = super().compile_or_warm_up_model()
+        if os.environ.get("EASYMAGPIE_CODEC_RELEASE_CACHE", "0").lower() in ("1", "true", "yes", "on"):
+            gib = float(1 << 30)
+            before = (torch.cuda.memory_allocated() / gib, torch.cuda.memory_reserved() / gib)
+            torch.cuda.empty_cache()
+            after = (torch.cuda.memory_allocated() / gib, torch.cuda.memory_reserved() / gib)
+            logger.warning(
+                "codec worker released cached GPU memory: allocated %.2f -> %.2f GiB, reserved %.2f -> %.2f GiB",
+                before[0],
+                after[0],
+                before[1],
+                after[1],
+            )
         if os.environ.get("EASYMAGPIE_VLLM_CODEC_CUDA_GRAPHS", "0").lower() in ("1", "true", "yes", "on"):
             max_batch = int(os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_MAX_BATCH", "32"))
             frames = tuple(int(f) for f in os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_FRAMES", "1,6,8").split(","))
