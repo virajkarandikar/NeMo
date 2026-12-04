@@ -107,38 +107,13 @@ def _predictor_with_blocks(arch: EasyMagpieOmniArch, *, seed: int):
 
 @pytest.mark.unit
 @pytest.mark.parametrize("num_tokens", [1, 7, 67])
-def test_prefill_mask_constant_matches_per_row_mask_embedding(monkeypatch, num_tokens):
-    import easymagpie_vllm_omni.acoustic_predictor as module
-
-    arch = _v2_arch(num_audio_codebooks=6)
-    hidden = torch.randn(num_tokens, arch.embedding_dim)
-    positions = torch.arange(num_tokens)
-
-    monkeypatch.setattr(module, "_PREFILL_MASK_CONST", False)
-    reference = _predictor_with_blocks(arch, seed=3)
-    reference.advance(hidden, positions=positions)
-
-    monkeypatch.setattr(module, "_PREFILL_MASK_CONST", True)
-    fast = _predictor_with_blocks(arch, seed=3)
-    fast.advance(hidden, positions=positions)
-
-    for ref_block, fast_block in zip(reference.blocks, fast.blocks):
-        assert len(ref_block.inputs) == len(fast_block.inputs) == 1
-        assert torch.equal(ref_block.inputs[0], fast_block.inputs[0])
-
-
-@pytest.mark.unit
-@pytest.mark.parametrize("num_tokens", [1, 7, 67])
-def test_codes_loop_without_predict_feeds_same_block_inputs_as_advance(monkeypatch, num_tokens):
+def test_codes_loop_without_predict_feeds_same_block_inputs_as_advance(num_tokens):
     """The compiled prefill path runs ``_codes_loop`` with no sampled rows; it must
     feed every block exactly what ``advance`` feeds it (MASK conditioning)."""
-    import easymagpie_vllm_omni.acoustic_predictor as module
-
     arch = _v2_arch(num_audio_codebooks=6)
     hidden = torch.randn(num_tokens, arch.embedding_dim)
     positions = torch.arange(num_tokens)
 
-    monkeypatch.setattr(module, "_PREFILL_MASK_CONST", False)
     reference = _predictor_with_blocks(arch, seed=5)
     reference.advance(hidden, positions=positions)
 

@@ -415,6 +415,28 @@ def _codec_segment_resets_state(request: Request) -> bool:
     return codec_streaming is False
 
 
+def _first_chunk_waiting(request: Request) -> bool:
+    """A waiting Stage-1 request whose first codec chunk has arrived and was never decoded."""
+    return len(request.prompt_token_ids or ()) > 0 and request.num_computed_tokens == 0
+
+
+def split_for_first_chunk_priority(
+    waiting_queue, running_queue: list[Request], deferred_last_step: bool
+) -> tuple[list[Request], list[Request]]:
+    """Return ``(kept_running, deferred_running)`` for one codec step.
+
+    When a new stream's first chunk is ready, ongoing streams (``num_computed_tokens > 0``)
+    sit out one step so the first chunk is decoded in a small batch. Ongoing streams are
+    never deferred on two consecutive steps, so they cannot starve under steady arrivals.
+    """
+    running = list(running_queue)
+    if deferred_last_step or not any(_first_chunk_waiting(r) for r in waiting_queue):
+        return running, []
+    kept = [r for r in running if r.num_computed_tokens == 0]
+    deferred = [r for r in running if r.num_computed_tokens != 0]
+    return kept, deferred
+
+
 class EasyMagpieCodecScheduler(OmniGenerationScheduler):
     """Keep each Stage-1 stream on one append-only native vLLM request."""
 
@@ -431,6 +453,26 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
         adapter._easymagpie_num_quantizers = num_quantizers
         adapter._poll_single_request = MethodType(_poll_native_codec_chunk, adapter)
         self._easymagpie_reset_on_update: set[str] = set()
+        # Opt-in: decode first chunks of new streams in a codec step of their own. Ongoing streams
+        # already have audio buffered at the client, so one skipped step is not audible, while a
+        # first chunk batched with many 8-frame chunks takes 2-3x longer (TTFA).
+        self._first_chunk_priority = os.environ.get("EASYMAGPIE_CODEC_FIRST_CHUNK_PRIORITY", "0") == "1"
+        self._deferred_running: list[Request] = []
+        self._deferred_last_step = False
+        if self._first_chunk_priority:
+            process_pending_chunks = adapter.process_pending_chunks
+
+            def process_then_prioritize(waiting_queue, running_queue, **kwargs):
+                process_pending_chunks(waiting_queue, running_queue, **kwargs)
+                kept, deferred = split_for_first_chunk_priority(
+                    waiting_queue, running_queue, self._deferred_last_step
+                )
+                self._deferred_last_step = bool(deferred)
+                if deferred:
+                    running_queue[:] = kept
+                    self._deferred_running = deferred
+
+            adapter.process_pending_chunks = process_then_prioritize
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> None:
         """Resume a text chunk, or reset Stage 1 for a new dialogue reply.
@@ -540,4 +582,10 @@ class EasyMagpieCodecScheduler(OmniGenerationScheduler):
 
     def schedule(self, *args, **kwargs):
         with self.chunk_transfer_adapter._easymagpie_chunk_lock:
-            return super().schedule(*args, **kwargs)
+            try:
+                return super().schedule(*args, **kwargs)
+            finally:
+                if self._deferred_running:
+                    # Ongoing streams resume next step, ahead of the newly admitted ones.
+                    self.running[:0] = [r for r in self._deferred_running if r not in self.running]
+                    self._deferred_running = []

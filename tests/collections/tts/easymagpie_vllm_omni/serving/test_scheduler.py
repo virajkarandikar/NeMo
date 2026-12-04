@@ -27,6 +27,7 @@ from easymagpie_vllm_omni.scheduler import (
     _codec_segment_resets_state,
     _poll_native_codec_chunk,
     _set_segment_finished,
+    split_for_first_chunk_priority,
 )
 from vllm.v1.request import RequestStatus
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARAsyncScheduler
@@ -654,3 +655,38 @@ def test_cold_codec_segment_stays_on_new_request_path(prompt_len, status, queue_
     assert scheduler.num_waiting_for_streaming_input == num_waiting
     assert session.status == status
     assert session.num_computed_tokens == 0
+
+
+def _priority_request(name, prompt_tokens, computed):
+    return SimpleNamespace(name=name, prompt_token_ids=list(range(prompt_tokens)), num_computed_tokens=computed)
+
+
+def test_first_chunk_priority_defers_ongoing_streams_for_one_step():
+    new = _priority_request("new", 6, 0)
+    ongoing = [_priority_request("a", 8, 16), _priority_request("b", 8, 24)]
+    admitted = _priority_request("admitted", 6, 0)
+
+    kept, deferred = split_for_first_chunk_priority([new], [*ongoing, admitted], deferred_last_step=False)
+
+    assert kept == [admitted]
+    assert deferred == ongoing
+
+
+def test_first_chunk_priority_never_defers_two_steps_in_a_row():
+    new = _priority_request("new", 6, 0)
+    ongoing = [_priority_request("a", 8, 16)]
+
+    kept, deferred = split_for_first_chunk_priority([new], ongoing, deferred_last_step=True)
+
+    assert kept == ongoing
+    assert deferred == []
+
+
+@pytest.mark.parametrize("waiting", [[], [_priority_request("empty", 0, 0)], [_priority_request("resumed", 8, 8)]])
+def test_first_chunk_priority_keeps_running_without_a_ready_first_chunk(waiting):
+    ongoing = [_priority_request("a", 8, 16), _priority_request("b", 8, 0)]
+
+    kept, deferred = split_for_first_chunk_priority(waiting, ongoing, deferred_last_step=False)
+
+    assert kept == ongoing
+    assert deferred == []

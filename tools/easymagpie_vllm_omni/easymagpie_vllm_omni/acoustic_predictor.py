@@ -18,9 +18,6 @@ from vllm.model_executor.models.nemotron_h import NemotronHAttentionDecoderLayer
 
 _DEFAULT_TOP_K = 80
 _MIN_SAMPLING_TEMPERATURE = 1e-4
-# Opt-in: add precomputed MASK conditioning in ``advance`` instead of re-embedding
-# an all-MASK column between every pair of blocks (bit-identical, fewer launches).
-_PREFILL_MASK_CONST = os.environ.get("EASYMAGPIE_PREFILL_MASK_CONST", "0") == "1"
 # Opt-in: run the 16-block predictor loop through vLLM's torch.compile + piecewise
 # CUDA graphs (``AcousticCodesLoop``) for prefill, mixed and decode steps.
 _PREDICTOR_COMPILE = os.environ.get("EASYMAGPIE_PREDICTOR_COMPILE", "0") == "1"
@@ -253,26 +250,6 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
         return self.audio_embedder.embed_audio_frame(codes)
 
     @torch.no_grad()
-    def mask_conditioning(self) -> torch.Tensor:
-        """Per-block MASK embeddings added before blocks 1..N-1 during ``advance``.
-
-        ``embed_codebooks`` on an all-MASK column zeroes the quantizer latent, so
-        every row equals the projection bias plus the block's MASK special
-        embedding. Computing it from one row with the same ops gives values that
-        are bit-identical to the per-row result. Built lazily after weights load.
-        """
-        cached = getattr(self, "_mask_conditioning", None)
-        if cached is not None:
-            return cached
-        device = self.audio_embedder.audio_code_projection.weight.device
-        rows = []
-        for block in self.blocks[:-1]:
-            mask = torch.full((1, block.num_codes), self.arch.mask_token_id, dtype=torch.long, device=device)
-            rows.append(self.audio_embedder.embed_codebooks(mask, block.codebook_indices))
-        self._mask_conditioning = torch.cat(rows, dim=0)
-        return self._mask_conditioning
-
-    @torch.no_grad()
     def advance(self, hidden_states: torch.Tensor, *, positions: torch.Tensor) -> None:
         """Populate every predictor cache using MASK conditioning between blocks."""
         if getattr(self, "_code_loop", None) is not None:
@@ -281,13 +258,6 @@ class EasyMagpieAcousticCodesPredictor(nn.Module):
             predict.zero_()
             # Noise only feeds discarded samples here, so it is not refreshed.
             self._run_code_loop(hidden_states, positions, predict)
-            return
-        if _PREFILL_MASK_CONST:
-            conditioning = self.mask_conditioning()
-            for index, block in enumerate(self.blocks):
-                if index:
-                    hidden_states = hidden_states + conditioning[index - 1]
-                hidden_states = block(hidden_states, positions)
             return
         num_tokens = hidden_states.shape[0]
         previous_codes = None

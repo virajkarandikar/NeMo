@@ -405,7 +405,24 @@ class EasyMagpieCodecGPUGenerationWorker(GPUGenerationWorker):
         if os.environ.get("EASYMAGPIE_VLLM_CODEC_CUDA_GRAPHS", "0").lower() in ("1", "true", "yes", "on"):
             max_batch = int(os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_MAX_BATCH", "32"))
             frames = tuple(int(f) for f in os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_FRAMES", "1,6,8").split(","))
+            # Largest shapes first: smaller graphs then reuse the shared pool's blocks. Ascending
+            # capture grows the pool with every larger shape (measured 16.0 vs 2.4 GiB at 32 x {1,6,8}).
+            descending = os.environ.get("EASYMAGPIE_VLLM_CODEC_GRAPH_DESCENDING", "1").lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            reserved_before = torch.cuda.memory_reserved() / float(1 << 30)
             with torch.inference_mode():
-                status = self.model_runner.model.prewarm_codec_graphs(range(1, max_batch + 1), frames)
-            logger.info("codec graph prewarm: %s", {k: v for k, v in status.items() if k != "warmed_shapes"})
+                status = self.model_runner.model.prewarm_codec_graphs(
+                    range(1, max_batch + 1), frames, descending=descending
+                )
+            logger.info(
+                "codec graph prewarm (descending=%s, reserved %.2f -> %.2f GiB): %s",
+                descending,
+                reserved_before,
+                torch.cuda.memory_reserved() / float(1 << 30),
+                {k: v for k, v in status.items() if k != "warmed_shapes"},
+            )
         return result
