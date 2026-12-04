@@ -78,7 +78,15 @@ def test_default_deploy_config_sizes_gpu_memory_explicitly_and_releases_codec_ca
         assert stage["gpu_memory_utilization"] < 0.5
     # The codec worker is what releases the startup profiling pass's cached memory.
     assert stages[1]["engine_extras"]["worker_cls"] == "easymagpie_vllm_omni.runner.EasyMagpieCodecGPUGenerationWorker"
-    assert stages[0]["max_num_seqs"] == stages[1]["max_num_seqs"]
+    # The single codec stage holds every stream of every talker replica.
+    assert stages[0].get("num_replicas", 1) * stages[0]["max_num_seqs"] == stages[1]["max_num_seqs"]
+
+
+def test_default_deploy_config_starts_with_a_one_frame_codec_chunk():
+    deploy = yaml.safe_load((EASYMAGPIE_ROOT / "deploy" / "easymagpie.yaml").read_text())
+    extra = deploy["connectors"]["connector_of_shared_memory"]["extra"]
+    assert extra["codec_startup_chunk_frames"] == [1, 6]
+    assert extra["codec_chunk_frames"] == 8
 
 
 def test_offline_demo_reuses_one_engine_with_self_contained_requests():
