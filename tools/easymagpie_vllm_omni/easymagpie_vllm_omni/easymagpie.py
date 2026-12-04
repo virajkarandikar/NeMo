@@ -29,13 +29,16 @@ one or more ``text_token`` ids per decode chunk and terminate the stream with ``
 from __future__ import annotations
 
 import bisect
+import contextlib
 import os
 from collections.abc import Callable, Iterable
 from typing import Any, Optional
 
 import torch
 from easymagpie_vllm_omni.acoustic_predictor import create_acoustic_predictor
+from easymagpie_vllm_omni.batched_feedback import gather_rows
 from easymagpie_vllm_omni.backbone_patches import (
+    patch_mamba_autotune_fastpath,
     patch_mamba_streaming_decode,
     patch_moe_routed_scale,
     patch_shared_expert_activation,
@@ -75,6 +78,57 @@ logger = init_logger(__name__)
 _DUMMY_TOKEN_ID = 0
 _AUDIO_OUTPUT_USER = 0
 _AUDIO_OUTPUT_REFERENCE = 1
+
+# Opt-in: the predictor runs eagerly on prefill and mixed steps, where vLLM's
+# default IR priority under inductor ("native") executes each RMSNorm as
+# separate PyTorch ops. Route those calls to the fused vLLM C kernels instead.
+# Decode-only steps (captured graphs) are unchanged. Not bit-identical: the fused
+# kernel reduces in a different order.
+_PREDICTOR_FUSED_NORM = os.environ.get("EASYMAGPIE_PREDICTOR_FUSED_NORM", "0") == "1"
+
+
+def _feedback_audio_codes(multimodal_outputs: Optional[dict[str, Any]]) -> Optional[torch.Tensor]:
+    """Return this step's acoustic codes tensor, or ``None`` when absent or empty.
+
+    The key depends on the emission mode (see make_omni_output): single-stage uses "model_outputs",
+    two-stage uses "audio_codes" / nested "codes.audio". Read whichever is present.
+    """
+    mm = multimodal_outputs or {}
+    audio_codes = mm.get("audio_codes")
+    if audio_codes is None:
+        audio_codes = mm.get("model_outputs")
+    if audio_codes is None:
+        codes = mm.get("codes")
+        if isinstance(codes, dict):
+            audio_codes = codes.get("audio")
+        elif "codes.audio" in mm:
+            audio_codes = mm.get("codes.audio")
+    if isinstance(audio_codes, torch.Tensor) and audio_codes.numel() > 0:
+        return audio_codes
+    return None
+
+
+def _eager_predictor_norms():
+    """Scope fused RMSNorm kernels around an eager predictor call when enabled."""
+    if not _PREDICTOR_FUSED_NORM:
+        return contextlib.nullcontext()
+    from vllm import ir
+
+    stack = contextlib.ExitStack()
+    stack.enter_context(ir.ops.rms_norm.set_priority(["vllm_c", "native"]))
+    stack.enter_context(ir.ops.fused_add_rms_norm.set_priority(["vllm_c", "native"]))
+    return stack
+
+
+def _predictor_input(hidden_states: torch.Tensor) -> torch.Tensor:
+    """Give the predictor its own copy of the backbone output when fused norms are on.
+
+    The vLLM C ``fused_add_rms_norm`` is in place: it overwrites its residual
+    argument, and NemotronH layers alias the block input as that residual. The
+    backbone output is read again after the predictor (phoneme prediction), so
+    the predictor must not share it.
+    """
+    return hidden_states.clone() if _PREDICTOR_FUSED_NORM else hidden_states
 
 
 def _merge_streaming_text_chunk(
@@ -145,6 +199,16 @@ class EasyMagpieTTSForConditionalGeneration(
     # Keep token-id views available to the custom Omni preprocess hook.
     requires_raw_input_tokens: bool = True
     have_multimodal_outputs: bool = True
+    # Defer each step's output (the device-to-host copy of the sampled codes and the host-side
+    # bookkeeping) so the engine can schedule and launch the next step while the GPU finishes this one.
+    # Without it the main thread blocks on that copy for about a quarter of every decode step.
+    # ``postprocess`` then runs eagerly, on the main thread, before the asynchronous output is created.
+    # The runner trims CUDA-graph padding rows from the deferred payload (see
+    # ``runner.trim_padded_payload_rows``); without that, padded batches sent padding rows to the codec.
+    # Opt-in: EASYMAGPIE_ASYNC_OMNI_OUTPUT=1; add EASYMAGPIE_ASYNC_OUTPUT_LAZY=1 to build the output on
+    # the engine thread instead of vLLM-Omni's background thread (faster at 32-64 streams).
+    use_async_omni_output: bool = os.environ.get("EASYMAGPIE_ASYNC_OMNI_OUTPUT", "0") == "1"
+    eager_omni_postprocess_before_async_output: bool = use_async_omni_output
 
     # Stage 1 (Code2Wav) consumes only the sampled codes (multimodal outputs),
     # never the backbone hidden states. Opt out of attaching ``hidden`` to the
@@ -203,6 +267,7 @@ class EasyMagpieTTSForConditionalGeneration(
         # state_indices_tensor_d). Force single-token extends to classify as
         # decodes so FULL/FULL_DECODE_ONLY cudagraphs read the right Mamba slot.
         patch_mamba_streaming_decode()
+        patch_mamba_autotune_fastpath()
 
         # ── Architecture-selected acoustic predictor ───────────────────
         with set_model_tag(arch.acoustic_predictor_type):
@@ -641,16 +706,21 @@ class EasyMagpieTTSForConditionalGeneration(
             if decode_idx is not None and num_req == 0:
                 # Pure prefill: advance all global predictor caches without
                 # projecting/sampling logits that no request will consume.
-                self.code_predictor.advance(hidden_states, positions=positions)
+                with _eager_predictor_norms():
+                    self.code_predictor.advance(_predictor_input(hidden_states), positions=positions)
                 codes = None
             else:
                 predict = torch.zeros(num_tokens, dtype=torch.bool, device=hidden_states.device)
                 if decode_idx is None:
                     predict.copy_(self._dec_audio_valid[:num_tokens].bool())
+                    codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
                 else:
                     valid = decode_idx[:num_req]
                     predict[valid] = self._dec_audio_valid[valid].bool()
-                codes = self.code_predictor.generate_codes(hidden_states, positions=positions, predict=predict)
+                    with _eager_predictor_norms():
+                        codes = self.code_predictor.generate_codes(
+                            _predictor_input(hidden_states), positions=positions, predict=predict
+                        )
             if decode_idx is None:
                 assert codes is not None
                 self._out_codes[:num_tokens].copy_(codes)
@@ -1735,23 +1805,31 @@ class EasyMagpieTTSForConditionalGeneration(
         last = req_start + hidden_states.shape[0] - 1
 
         out: dict[str, Any] = {}
-        mm = multimodal_outputs or {}
-        # The codes key depends on the emission mode (see make_omni_output):
-        # single-stage uses "model_outputs", two-stage uses "audio_codes" /
-        # nested "codes.audio". Read whichever is present.
-        audio_codes = mm.get("audio_codes")
-        if audio_codes is None:
-            audio_codes = mm.get("model_outputs")
-        if audio_codes is None:
-            codes = mm.get("codes")
-            if isinstance(codes, dict):
-                audio_codes = codes.get("audio")
-            elif "codes.audio" in mm:
-                audio_codes = mm.get("codes.audio")
-        if isinstance(audio_codes, torch.Tensor) and audio_codes.numel() > 0:
+        audio_codes = _feedback_audio_codes(multimodal_outputs)
+        if audio_codes is not None:
             out["last_audio_codes"] = audio_codes[last : last + 1].detach()
         if self.has_phoneme:
             out["last_phoneme_token"] = self._dec_phoneme_tokens[last : last + 1].detach().clone()
+        return out
+
+    def batched_postprocess(
+        self, multimodal_outputs: Optional[dict[str, Any]], last_rows: list[int]
+    ) -> dict[str, torch.Tensor]:
+        """Gather ``postprocess``'s feedback for many requests at once (``EASYMAGPIE_BATCHED_FEEDBACK``).
+
+        ``last_rows[i]`` is request ``i``'s last scheduled token row in this step's flat batch, the same row
+        ``postprocess`` derives from its hidden-state slice. Each returned tensor has one row per entry of
+        ``last_rows`` and owns its storage, so row ``i`` equals what ``postprocess`` plus the runner's
+        GPU-resident clone would store for request ``i``.
+        """
+        out: dict[str, torch.Tensor] = {}
+        if not last_rows:
+            return out
+        audio_codes = _feedback_audio_codes(multimodal_outputs)
+        if audio_codes is not None:
+            out["last_audio_codes"] = gather_rows(audio_codes, last_rows)
+        if self.has_phoneme:
+            out["last_phoneme_token"] = gather_rows(self._dec_phoneme_tokens, last_rows)
         return out
 
     # ------------------------------------------------------------------

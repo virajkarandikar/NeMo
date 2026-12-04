@@ -27,6 +27,7 @@ from typing import Any
 
 import torch
 from vllm_omni.engine.serialization import deserialize_additional_information
+from easymagpie_vllm_omni.batched_feedback import BATCHED_FEEDBACK, store_batched_feedback, store_owned_update
 from vllm_omni.worker import gpu_ar_worker
 from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
 from vllm_omni.worker.gpu_ar_worker import GPUARWorker
@@ -68,6 +69,34 @@ def merge_streaming_additional_information(
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+
+# Opt-in (with EASYMAGPIE_ASYNC_OMNI_OUTPUT=1): build the asynchronous Omni output lazily in ``get_output``
+# instead of on vLLM-Omni's background builder thread. With the single-process executor ``get_output`` runs on
+# the engine thread after the next step has been launched, so the device-to-host wait still overlaps the next
+# step's host work, but nothing reads runner state concurrently with the main thread.
+if os.environ.get("EASYMAGPIE_ASYNC_OUTPUT_LAZY", "0") == "1":
+    from vllm_omni.worker import gpu_ar_model_runner as _omni_ar_runner
+
+    _omni_ar_runner.OmniAsyncGPUModelRunnerOutput._build_output_in_background = lambda self: None
+
+
+def trim_padded_payload_rows(value: Any, padded_rows: int, scheduled_rows: int) -> Any:
+    """Drop CUDA-graph padding rows from per-token payload tensors (first dim == ``padded_rows``).
+
+    vLLM-Omni slices a per-token multimodal tensor per request only when its first dimension equals the
+    hidden-state length or the scheduled token count. The asynchronous output path passes an empty hidden-state
+    tensor when ``omni_pooler_payload_include_hidden`` is off, so a graph-padded codes tensor matched neither and
+    every request received the whole batch (its last row is a padding row). Padding is always at the tail.
+    """
+    if padded_rows <= scheduled_rows:
+        return value
+    if isinstance(value, torch.Tensor):
+        if value.dim() > 0 and value.shape[0] == padded_rows:
+            return value[:scheduled_rows]
+        return value
+    if isinstance(value, dict):
+        return {key: trim_padded_payload_rows(item, padded_rows, scheduled_rows) for key, item in value.items()}
+    return value
 
 
 class EasyMagpieGPUARModelRunner(GPUARModelRunner):
@@ -126,6 +155,93 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
                 self._store_value(existing, key, value, top_level_gpu_keys)
         request.additional_information_cpu = existing
 
+    def _build_omni_model_runner_output_from_snapshot(self, *args, **kwargs):
+        """Trim graph-padding rows from the async snapshot so vLLM-Omni slices codes per request.
+
+        Only the asynchronous output path hands this builder an empty hidden-state tensor; the synchronous path is
+        untouched. See ``trim_padded_payload_rows``.
+        """
+        hidden = kwargs.get("hidden_states")
+        scheduler_output = kwargs.get("scheduler_output")
+        multimodal_outputs = kwargs.get("multimodal_outputs")
+        if (
+            isinstance(hidden, torch.Tensor)
+            and hidden.dim() > 0
+            and hidden.shape[0] == 0
+            and scheduler_output is not None
+            and isinstance(multimodal_outputs, dict)
+        ):
+            scheduled = int(scheduler_output.total_num_scheduled_tokens)
+            codes = multimodal_outputs.get("audio_codes", multimodal_outputs.get("model_outputs"))
+            if isinstance(codes, torch.Tensor) and codes.dim() > 0 and codes.shape[0] > scheduled:
+                kwargs["multimodal_outputs"] = trim_padded_payload_rows(multimodal_outputs, int(codes.shape[0]), scheduled)
+        return super()._build_omni_model_runner_output_from_snapshot(*args, **kwargs)
+
+    def _process_additional_information_updates(
+        self,
+        hidden_states,
+        multimodal_outputs,
+        num_scheduled_tokens_np,
+        scheduler_output,
+        combined_hidden_states=None,
+        combined_multimodal_outputs=None,
+        req_ids_filter=None,
+        req_ids=None,
+        query_start_loc_cpu=None,
+    ) -> None:
+        """Store every request's decode feedback with one gather per key (``EASYMAGPIE_BATCHED_FEEDBACK``).
+
+        Equivalent to the generic loop (``postprocess`` per request, then a clone per GPU-resident key):
+        request ``i``'s feedback row is its last scheduled token row. Prefix-cache combined outputs, a model
+        without ``batched_postprocess`` or the flag off take the generic path unchanged.
+        """
+        model = getattr(self, "model", None)
+        gather = getattr(model, "batched_postprocess", None)
+        if (
+            not BATCHED_FEEDBACK
+            or not callable(gather)
+            or combined_hidden_states
+            or combined_multimodal_outputs
+            or not getattr(model, "has_postprocess", False)
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.dim() == 0
+        ):
+            return super()._process_additional_information_updates(
+                hidden_states,
+                multimodal_outputs,
+                num_scheduled_tokens_np,
+                scheduler_output,
+                combined_hidden_states,
+                combined_multimodal_outputs,
+                req_ids_filter,
+                req_ids,
+                query_start_loc_cpu,
+            )
+        req_ids = req_ids if req_ids is not None else self.input_batch.req_ids
+        if query_start_loc_cpu is None:
+            query_start_loc_cpu = self.query_start_loc.cpu
+            if callable(query_start_loc_cpu):
+                query_start_loc_cpu = query_start_loc_cpu()
+        # postprocess locates a request's row from its hidden-state slice's storage offset.
+        base = hidden_states.storage_offset() // (hidden_states.stride(0) or 1)
+        kept_ids, last_rows = [], []
+        for req_index, req_id in enumerate(req_ids):
+            if req_ids_filter is not None and req_id not in req_ids_filter:
+                continue
+            scheduled = int(num_scheduled_tokens_np[req_index])
+            if scheduled <= 0:
+                continue
+            kept_ids.append(req_id)
+            last_rows.append(base + int(query_start_loc_cpu[req_index]) + scheduled - 1)
+        try:
+            stacked = gather(multimodal_outputs, last_rows)
+            store_batched_feedback(self.model_intermediate_buffer, self.requests, kept_ids, stacked)
+        except Exception as error:  # mirror the generic loop: log, never fail the step
+            logger.error("Error merging batched additional information for requests %s: %s", kept_ids, error)
+            import traceback
+
+            traceback.print_exc()
+
     def _try_complete_decode_preprocess(self, input_ids, inputs_embeds, counts) -> bool:
         """Finish a pure single-token decode batch without the generic per-request loop.
 
@@ -167,8 +283,13 @@ class EasyMagpieGPUARModelRunner(GPUARModelRunner):
             reason = "row_order"
         if reason is None:
             inputs_embeds[:count].zero_()
-            for index, req_id in enumerate(req_ids):
-                self._update_intermediate_buffer(req_id, prepared[index])
+            if BATCHED_FEEDBACK:
+                # prepare_decode_batch built these updates from fresh tensors this step; no clone needed.
+                for index, req_id in enumerate(req_ids):
+                    store_owned_update(self.model_intermediate_buffer, self.requests, req_id, prepared[index])
+            else:
+                for index, req_id in enumerate(req_ids):
+                    self._update_intermediate_buffer(req_id, prepared[index])
             model._prepared_decode_updates = {}
             self._complete_decode_hits = getattr(self, "_complete_decode_hits", 0) + 1
             hit = True
